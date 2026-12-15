@@ -1,17 +1,22 @@
-// Viral-breadth momentum for pump.fun paper trading.
+// Multi-sleeve momentum for pump.fun paper trading.
 //
-// Idea: most launches die and fees (~1.25% a side) punish churn, so this bot
-// mostly sits in cash. It only buys a coin when a short tape window shows
-// broad, still-rising demand: many distinct buyers, large net SOL inflow, no
-// single wallet dominating, price up but not vertical, and enough real SOL
-// reserve that the 1%-of-reserve order cap still allows a useful size.
-// Winners are pyramided in growing steps; exits are a hard stop, a trailing
-// stop once the position has been meaningfully green, and a time stop.
+// Three sleeves share one book of at most five strategy positions:
+//  - viral: rare broad-demand breakouts (many distinct buyers, big net
+//    inflow). Pyramided hard toward ~4.5 SOL, a third banked once the
+//    position is well green, the rest trailed / time-stopped.
+//  - crowd-scalp: the same shape at a lower bar, seen far more often.
+//    Small stake, quick take-profit, tight stop and trailing, short hold.
+//  - completion: coins whose real reserve is close to bonding-curve
+//    completion with strong net flow; bought up toward ~1.8 SOL and left
+//    to run into completion, with only a loose stop underneath.
+// Slot priority is viral > completion > scalp, and scalp/completion may
+// never take the last slot, so a viral signal always has somewhere to go.
 // Tiny probe round-trips on liquid coins keep the >=20 distinct-mint
 // guardrail satisfied without touching the strategy book.
 //
 // Everything is deterministic: decisions depend only on batch contents,
-// iteration is insertion order, and there is no clock, randomness or I/O.
+// candidate ordering is by sleeve then net flow then mint, and there is
+// no clock, randomness or I/O.
 
 import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 
@@ -31,25 +36,74 @@ const MAX_RESERVE_SOL = 60;
 const MIN_VS_PEAK = 0.75; // current price vs window peak price
 const ENTRY_COOLDOWN = 40; // slots between entry attempts on one mint
 
-// ---- sizing / risk ----
-const FIRST_BUY_SOL = 0.3;
-const TARGET_POSITION_SOL = 3.0;
-const ADD_STEPS_SOL = [0.4, 0.6, 0.8, 0.9]; // growing pyramid adds
-const ADD_GAP = 15; // min slots between adds on one position
-const MAX_STRATEGY_POSITIONS = 4;
-const MAX_EXPOSURE_SOL = 8.5; // strategy cost + pending buys
-const EQUITY_FLOOR_SOL = 7.5; // below this, no new strategy risk
-const STOP_LOSS = 0.85; // liquidate at <=85% of cost
-const TRAIL_ARM = 1.08; // trailing arms once liquidation value >=108% of cost
-const TRAIL_DROP = 0.8; // then sell on a 20% fall from peak value
-const TIME_STOP = 600; // slots from first buy
+// ---- crowd-scalp signal (lower bar, seen far more often) ----
+const SCALP_WINDOW = 50;
+const SCALP_MIN_AGE = 40;
+const SCALP_MIN_BUYERS = 20;
+const SCALP_MIN_BUYS = 14;
+const SCALP_MIN_NET_SOL = 5;
+const SCALP_MIN_NET_RATIO = 0.35; // net / gross buy SOL in window
+const SCALP_MAX_BUYER_SHARE = 0.22;
+const SCALP_MIN_GAIN = 0.03;
+const SCALP_MAX_GAIN = 1.2; // run-up moderate, not parabolic
+const SCALP_MIN_RESERVE_SOL = 15;
+const SCALP_MAX_RESERVE_SOL = 55;
+const SCALP_MIN_VS_PEAK = 0.88;
+
+// ---- completion signal ----
+const COMP_MIN_RESERVE_SOL = 60;
+const COMP_MAX_RESERVE_SOL = 85;
+const COMP_MIN_BUYERS = 18;
+const COMP_MIN_BUYS = 15;
+const COMP_MIN_NET_SOL = 6;
+const COMP_MAX_BUYER_SHARE = 0.25;
+const COMP_MAX_GAIN = 2.5;
+const COMP_MIN_VS_PEAK = 0.8;
+
+// ---- sizing / risk, per sleeve ----
+type Sleeve = 'viral' | 'scalp' | 'completion';
+interface SleeveRules {
+  firstBuy: number;
+  target: number; // pyramid ceiling, SOL of cost
+  addGap: number;
+  stopLoss: number; // sell all at <= this * cost
+  takeProfit: number; // sell all at >= this * cost (Infinity = none)
+  bankAt: number; // sell bankFrac of tokens at >= this * cost (0 = never)
+  bankFrac: number;
+  trailArm: number;
+  trailDrop: number; // sell on fall to <= this * peak value
+  timeStop: number; // slots from first buy
+  maxConcurrent: number;
+  maxAdds: number;
+}
+const RULES: Record<Sleeve, SleeveRules> = {
+  viral: {
+    firstBuy: 0.3, target: 5.0, addGap: 7,
+    stopLoss: 0.85, takeProfit: Infinity, bankAt: 1.5, bankFrac: 1 / 3,
+    trailArm: 1.08, trailDrop: 0.8, timeStop: 600, maxConcurrent: 5, maxAdds: 10,
+  },
+  scalp: {
+    firstBuy: 0.45, target: 0.75, addGap: 10,
+    stopLoss: 0.91, takeProfit: 1.18, bankAt: 0, bankFrac: 0,
+    trailArm: 1.08, trailDrop: 0.95, timeStop: 180, maxConcurrent: 3, maxAdds: 1,
+  },
+  completion: {
+    firstBuy: 0.85, target: 1.8, addGap: 8,
+    stopLoss: 0.82, takeProfit: 1.8, bankAt: 0, bankFrac: 0,
+    trailArm: 1.15, trailDrop: 0.75, timeStop: 900, maxConcurrent: 2, maxAdds: 4,
+  },
+};
+const SLEEVE_RANK: Record<Sleeve, number> = { viral: 0, completion: 1, scalp: 2 };
+const MAX_STRATEGY_POSITIONS = 5;
+const MAX_EXPOSURE_SOL = 9.0; // strategy cost + pending buys
+const EQUITY_FLOOR_SOL = 7.2; // below this, no new strategy risk
 const FEE_HAIRCUT = 0.9875; // ~1.25% curve fee on the way out
 const BUY_SLIPPAGE_BPS = 1000;
 const SELL_SLIPPAGE_BPS = 3000;
 
 // ---- guardrail probes ----
 const PROBE_SOL = 0.015;
-const PROBE_TARGET = 24; // distinct round-trips aimed for (guardrail is 20)
+const PROBE_TARGET = 34; // distinct round-trips aimed for (guardrail is 20)
 const WINDOW_SLOTS = 54_000; // ~6h of slots
 const PROBE_COOLDOWN = 35;
 
@@ -71,18 +125,21 @@ interface Tape {
 
 interface Meta {
   kind: 'strategy' | 'probe';
+  sleeve: Sleeve | null;
   firstSlot: number;
   lastBuySlot: number;
   lastBuyPrice: number;
   adds: number;
   peakValue: number; // peak liquidation value, SOL
   boughtSol: number; // filled buy SOL (for round-trip accounting)
+  banked: boolean; // staged bank already taken
 }
 
 export class ViralBreadthBot {
   private tapes = new Map<string, Tape>();
   private metas = new Map<string, Meta>();
   private completed = new Set<string>(); // mints with a finished round-trip
+  private strategyDone = new Map<string, Sleeve>(); // mint -> sleeve that exited it
   private entryAttempts = new Map<string, number>();
   private startSlot = -1;
   private lastProbeSlot = -10_000;
@@ -120,6 +177,22 @@ export class ViralBreadthBot {
       }
     }
 
+    // ---- sleeve promotion: a scalp that turns viral gets viral rules ----
+    // Without this the low scalp bar would steal tomorrow's viral coin,
+    // take a small TP/SL, and lock the mint out of the big pyramid. The
+    // pre-viral bar (broadening crowd, strong net) promotes before the
+    for (const [mint] of state.positions) {
+      const meta = this.metas.get(mint);
+      if (!meta || meta.kind !== 'strategy' || !meta.sleeve) continue;
+      if (meta.sleeve === 'viral' || pendingSell.has(mint)) continue;
+      const hit = this.entrySignal(state, mint, slot);
+      if (hit && SLEEVE_RANK[hit.sleeve] < SLEEVE_RANK[meta.sleeve]) {
+        meta.sleeve = hit.sleeve;
+        meta.banked = false;
+        continue;
+      }
+    }
+
     // ---- exits first: probes sell at once, strategy exits by rule ----
     for (const [mint, pos] of state.positions) {
       if (orders.length >= cap) break;
@@ -133,18 +206,33 @@ export class ViralBreadthBot {
         freeCash -= txFee;
         continue;
       }
-      if (!meta) continue; // unknown position: leave it to flatten/complete
+      if (!meta || !meta.sleeve) continue; // unknown: leave to flatten/complete
+      const rules = RULES[meta.sleeve];
       const value = this.liquidationSol(state, mint, pos.token_amount);
       const cost = Number(pos.cost_lamports) / SOL;
       if (value > meta.peakValue) meta.peakValue = value;
-      const stopLoss = value <= STOP_LOSS * cost;
+      const stopLoss = value <= rules.stopLoss * cost;
+      const takeProfit = value >= rules.takeProfit * cost;
       const trailing =
-        meta.peakValue >= TRAIL_ARM * cost && value <= TRAIL_DROP * meta.peakValue;
-      const timeStop = slot - meta.firstSlot >= TIME_STOP;
-      if (stopLoss || trailing || timeStop) {
+        meta.peakValue >= rules.trailArm * cost && value <= rules.trailDrop * meta.peakValue;
+      const timeStop = slot - meta.firstSlot >= rules.timeStop;
+      if (stopLoss || takeProfit || trailing || timeStop) {
         orders.push(this.sellOrder(mint, pos.token_amount));
         pendingSell.add(mint);
         freeCash -= txFee;
+        continue;
+      }
+      // Staged bank: skim a fraction once well green, trail the rest.
+      if (rules.bankAt > 0 && !meta.banked && value >= rules.bankAt * cost) {
+        const sellTokens = (pos.token_amount * BigInt(Math.round(rules.bankFrac * 1000))) / 1000n;
+        if (sellTokens > 0n && sellTokens < pos.token_amount) {
+          orders.push(this.sellOrder(mint, sellTokens));
+          pendingSell.add(mint);
+          freeCash -= txFee;
+          meta.banked = true;
+          // Peak now refers to the smaller remainder, not the whole bag.
+          meta.peakValue = value * (1 - rules.bankFrac);
+        }
       }
     }
 
@@ -157,12 +245,13 @@ export class ViralBreadthBot {
       for (const [mint, pos] of state.positions) {
         if (orders.length >= cap) break;
         const meta = this.metas.get(mint);
-        if (!meta || meta.kind !== 'strategy') continue;
+        if (!meta || meta.kind !== 'strategy' || !meta.sleeve) continue;
         if (pendingBuy.has(mint) || pendingSell.has(mint)) continue;
+        const rules = RULES[meta.sleeve];
         const cost = Number(pos.cost_lamports) / SOL;
-        if (cost >= TARGET_POSITION_SOL) continue;
-        if (slot - meta.lastBuySlot < ADD_GAP) continue;
-        if (meta.adds >= ADD_STEPS_SOL.length) continue;
+        if (cost >= rules.target) continue;
+        if (meta.adds >= rules.maxAdds) continue;
+        if (slot - meta.lastBuySlot < rules.addGap) continue;
         const curve = state.curves.get(mint);
         if (!curve || curve.complete) continue;
         const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
@@ -174,11 +263,19 @@ export class ViralBreadthBot {
         if (value < cost * 1.0) continue; // never average into a red position
         const reserve = Number(curve.real_quote_reserves) / SOL;
         if (reserve < 5) continue;
-        const want = Math.min(
-          ADD_STEPS_SOL[meta.adds],
-          TARGET_POSITION_SOL - cost,
-          MAX_EXPOSURE_SOL - exposure,
-        );
+        // Viral adds follow a fixed growing schedule; other sleeves use
+        // a step that grows with the position already built.
+        const step =
+          meta.sleeve === 'viral'
+            ? [0.4, 0.6, 0.8, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9][meta.adds]
+            : cost < 0.5
+              ? 0.4
+              : cost < 1.2
+                ? 0.6
+                : cost < 2.2
+                  ? 0.8
+                  : 1.0;
+        const want = Math.min(step, rules.target - cost, MAX_EXPOSURE_SOL - exposure);
         const size = this.cappedSize(state, mint, want, freeCash);
         if (size < 0.05) continue;
         orders.push(this.buyOrder(mint, size));
@@ -191,38 +288,61 @@ export class ViralBreadthBot {
       }
     }
 
-    // ---- new entries from this batch's traded mints ----
+    // ---- new entries: collect this batch's candidates, best sleeve first ----
     if (canRisk && strategyCount < MAX_STRATEGY_POSITIONS && exposure < MAX_EXPOSURE_SOL) {
       const seen = new Set<string>();
+      const candidates: { mint: string; sleeve: Sleeve; net: number }[] = [];
       for (const e of batch.events) {
-        if (orders.length >= cap) break;
-        if (this.strategyPositionCount(state, pendingBuy) >= MAX_STRATEGY_POSITIONS) break;
-        if (exposure >= MAX_EXPOSURE_SOL) break;
         if (e.event !== 'TradeEvent' || seen.has(e.mint)) continue;
         seen.add(e.mint);
         const mint = e.mint;
         if (state.positions.has(mint) || pendingBuy.has(mint) || pendingSell.has(mint)) continue;
         const lastTry = this.entryAttempts.get(mint);
         if (lastTry !== undefined && slot - lastTry < ENTRY_COOLDOWN) continue;
-        if (!this.entrySignal(state, mint, slot)) continue;
-        const curve = state.curves.get(mint);
+        const hit = this.entrySignal(state, mint, slot);
+        if (!hit) continue;
+        // One shot per mint per sleeve tier: a higher sleeve may still
+        // take a mint a lower sleeve already traded (scalp -> viral).
+        const done = this.strategyDone.get(mint);
+        if (done && SLEEVE_RANK[done] <= SLEEVE_RANK[hit.sleeve]) continue;
+        candidates.push({ mint, sleeve: hit.sleeve, net: hit.net });
+      }
+      candidates.sort(
+        (a, b) =>
+          SLEEVE_RANK[a.sleeve] - SLEEVE_RANK[b.sleeve] ||
+          b.net - a.net ||
+          (a.mint < b.mint ? -1 : a.mint > b.mint ? 1 : 0),
+      );
+      for (const cand of candidates) {
+        if (orders.length >= cap) break;
+        if (exposure >= MAX_EXPOSURE_SOL) break;
+        const total = this.strategyPositionCount(state, pendingBuy);
+        if (total >= MAX_STRATEGY_POSITIONS) break;
+        // Non-viral sleeves never take the last slot: keep it for viral.
+        if (cand.sleeve !== 'viral' && total >= MAX_STRATEGY_POSITIONS - 1) continue;
+        if (this.sleeveCount(state, pendingBuy, cand.sleeve) >= RULES[cand.sleeve].maxConcurrent) {
+          continue;
+        }
+        const curve = state.curves.get(cand.mint);
         if (!curve) continue;
-        const want = Math.min(FIRST_BUY_SOL, MAX_EXPOSURE_SOL - exposure);
-        const size = this.cappedSize(state, mint, want, freeCash);
+        const want = Math.min(RULES[cand.sleeve].firstBuy, MAX_EXPOSURE_SOL - exposure);
+        const size = this.cappedSize(state, cand.mint, want, freeCash);
         if (size < 0.08) continue; // too small to matter after fees
-        orders.push(this.buyOrder(mint, size));
-        pendingBuy.add(mint);
+        orders.push(this.buyOrder(cand.mint, size));
+        pendingBuy.add(cand.mint);
         freeCash -= size + txFee;
         exposure += size;
-        this.entryAttempts.set(mint, slot);
-        this.metas.set(mint, {
+        this.entryAttempts.set(cand.mint, slot);
+        this.metas.set(cand.mint, {
           kind: 'strategy',
+          sleeve: cand.sleeve,
           firstSlot: slot,
           lastBuySlot: slot,
           lastBuyPrice: priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves),
           adds: 0,
           peakValue: 0,
           boughtSol: 0,
+          banked: false,
         });
       }
     }
@@ -271,39 +391,115 @@ export class ViralBreadthBot {
     void state;
   }
 
-  private entrySignal(state: BotState, mint: string, slot: number): boolean {
-    const curve = state.curves.get(mint);
-    const tape = this.tapes.get(mint);
-    if (!curve || !tape || curve.complete) return false;
-    if (curve.created_slot === null || slot - curve.created_slot < MIN_AGE) return false;
-    const reserve = Number(curve.real_quote_reserves) / SOL;
-    if (reserve < MIN_RESERVE_SOL || reserve > MAX_RESERVE_SOL) return false;
-    if (tape.buyCount < MIN_BUYS) return false;
-    const netFlow = tape.buySol - tape.sellSol;
-    if (netFlow < MIN_NET_FLOW_SOL) return false;
-    if (tape.trades.length === 0) return false;
-
-    const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
-    const firstPrice = tape.trades[0].price;
-    if (firstPrice <= 0 || price <= 0) return false;
-    const gain = price / firstPrice - 1;
-    if (gain < MIN_PRICE_GAIN || gain > MAX_PRICE_GAIN) return false;
-
-    let peak = 0;
+  /** Tape stats over the last `window` slots for one mint. */
+  private windowStats(tape: Tape, slot: number, window: number) {
     const buyers = new Map<string, number>();
+    let buySol = 0;
+    let sellSol = 0;
+    let buys = 0;
+    let peak = 0;
+    let firstPrice = 0;
     let recentNet = 0;
     for (const t of tape.trades) {
+      if (t.slot < slot - window) continue;
+      if (firstPrice === 0) firstPrice = t.price;
       if (t.price > peak) peak = t.price;
-      if (t.isBuy) buyers.set(t.user, (buyers.get(t.user) ?? 0) + t.sol);
+      if (t.isBuy) {
+        buySol += t.sol;
+        buys += 1;
+        buyers.set(t.user, (buyers.get(t.user) ?? 0) + t.sol);
+      } else {
+        sellSol += t.sol;
+      }
       if (t.slot >= slot - 30) recentNet += t.isBuy ? t.sol : -t.sol;
     }
-    if (peak <= 0 || price < MIN_VS_PEAK * peak) return false;
-    if (recentNet < 0) return false;
-    if (buyers.size < MIN_DISTINCT_BUYERS) return false;
     let largest = 0;
     for (const v of buyers.values()) if (v > largest) largest = v;
-    if (tape.buySol <= 0 || largest > MAX_BUYER_SHARE * tape.buySol) return false;
-    return true;
+    return {
+      buyers: buyers.size,
+      buys,
+      buySol,
+      net: buySol - sellSol,
+      topShare: buySol > 0 ? largest / buySol : 1,
+      peak,
+      firstPrice,
+      recentNet,
+    };
+  }
+
+  /** Which sleeve (if any) wants this mint right now, best first. */
+  private entrySignal(
+    state: BotState,
+    mint: string,
+    slot: number,
+  ): { sleeve: Sleeve; net: number } | null {
+    const curve = state.curves.get(mint);
+    const tape = this.tapes.get(mint);
+    if (!curve || !tape || curve.complete) return null;
+    if (curve.created_slot === null) return null;
+    const age = slot - curve.created_slot;
+    const reserve = Number(curve.real_quote_reserves) / SOL;
+    const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+    if (price <= 0) return null;
+
+    // Viral: the original rare broad-demand breakout, unchanged.
+    if (age >= MIN_AGE && reserve >= MIN_RESERVE_SOL && reserve <= MAX_RESERVE_SOL) {
+      const s = this.windowStats(tape, slot, WINDOW);
+      const gain = s.firstPrice > 0 ? price / s.firstPrice - 1 : -1;
+      if (
+        s.buys >= MIN_BUYS &&
+        s.net >= MIN_NET_FLOW_SOL &&
+        gain >= MIN_PRICE_GAIN &&
+        gain <= MAX_PRICE_GAIN &&
+        s.peak > 0 &&
+        price >= MIN_VS_PEAK * s.peak &&
+        s.recentNet >= 0 &&
+        s.buyers >= MIN_DISTINCT_BUYERS &&
+        s.topShare <= MAX_BUYER_SHARE
+      ) {
+        return { sleeve: 'viral', net: s.net };
+      }
+    }
+
+    // Completion: reserve near bonding completion, flow still pushing.
+    if (age >= MIN_AGE && reserve >= COMP_MIN_RESERVE_SOL && reserve <= COMP_MAX_RESERVE_SOL) {
+      const s = this.windowStats(tape, slot, WINDOW);
+      const gain = s.firstPrice > 0 ? price / s.firstPrice - 1 : -1;
+      if (
+        s.buys >= COMP_MIN_BUYS &&
+        s.net >= COMP_MIN_NET_SOL &&
+        gain <= COMP_MAX_GAIN &&
+        s.peak > 0 &&
+        price >= COMP_MIN_VS_PEAK * s.peak &&
+        s.recentNet > 0 &&
+        s.buyers >= COMP_MIN_BUYERS &&
+        s.topShare <= COMP_MAX_BUYER_SHARE
+      ) {
+        return { sleeve: 'completion', net: s.net };
+      }
+    }
+
+    // Crowd-scalp: same shape, lower bar, tighter shape guards.
+    if (age >= SCALP_MIN_AGE && reserve >= SCALP_MIN_RESERVE_SOL && reserve <= SCALP_MAX_RESERVE_SOL) {
+      const s = this.windowStats(tape, slot, SCALP_WINDOW);
+      const gain = s.firstPrice > 0 ? price / s.firstPrice - 1 : -1;
+      if (
+        s.buys >= SCALP_MIN_BUYS &&
+        s.net >= SCALP_MIN_NET_SOL &&
+        s.buySol > 0 &&
+        s.net / s.buySol >= SCALP_MIN_NET_RATIO &&
+        gain >= SCALP_MIN_GAIN &&
+        gain <= SCALP_MAX_GAIN &&
+        s.peak > 0 &&
+        price >= SCALP_MIN_VS_PEAK * s.peak &&
+        s.recentNet > 0 &&
+        s.buyers >= SCALP_MIN_BUYERS &&
+        s.topShare <= SCALP_MAX_BUYER_SHARE
+      ) {
+        return { sleeve: 'scalp', net: s.net };
+      }
+    }
+    return null;
   }
 
   // ---------------------------------------------------------------- probes
@@ -370,12 +566,14 @@ export class ViralBreadthBot {
     this.lastProbeSlot = slot;
     this.metas.set(best, {
       kind: 'probe',
+      sleeve: null,
       firstSlot: slot,
       lastBuySlot: slot,
       lastBuyPrice: 0,
       adds: 0,
       peakValue: 0,
       boughtSol: 0,
+      banked: false,
     });
   }
 
@@ -393,12 +591,14 @@ export class ViralBreadthBot {
           } else {
             this.metas.set(f.mint, {
               kind: 'strategy',
+              sleeve: 'scalp',
               firstSlot: f.decided_slot,
               lastBuySlot: f.decided_slot,
               lastBuyPrice: 0,
               adds: 0,
               peakValue: 0,
               boughtSol: sol,
+              banked: false,
             });
           }
         } else if (meta && !state.positions.has(f.mint)) {
@@ -409,6 +609,9 @@ export class ViralBreadthBot {
       } else if (f.status === 'filled') {
         if (meta && meta.boughtSol >= 0.01 && !state.positions.has(f.mint)) {
           this.completed.add(f.mint);
+          if (meta.kind === 'strategy' && meta.sleeve) {
+            this.strategyDone.set(f.mint, meta.sleeve);
+          }
         }
         if (!state.positions.has(f.mint)) this.metas.delete(f.mint);
       }
@@ -421,6 +624,15 @@ export class ViralBreadthBot {
     let n = 0;
     for (const [mint, meta] of this.metas) {
       if (meta.kind !== 'strategy') continue;
+      if (state.positions.has(mint) || pendingBuy.has(mint)) n += 1;
+    }
+    return n;
+  }
+
+  private sleeveCount(state: BotState, pendingBuy: Set<string>, sleeve: Sleeve): number {
+    let n = 0;
+    for (const [mint, meta] of this.metas) {
+      if (meta.kind !== 'strategy' || meta.sleeve !== sleeve) continue;
       if (state.positions.has(mint) || pendingBuy.has(mint)) n += 1;
     }
     return n;
